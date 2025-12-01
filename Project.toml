@@ -1,0 +1,6 @@
+[deps]
+BlackBoxOptim = "a134a8b2-14d6-55f6-9291-3336d3ab0209"
+Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
+HypothesisTests = "09f84164-cd44-5f33-b23f-e6b0d136a0d5"
+KernelDensity = "5ab0869b-81aa-558d-bb23-cbf5423bbe9b"
+PyCall = "438e738f-606a-5dbb-bf0a-cddfbfd45ab0"

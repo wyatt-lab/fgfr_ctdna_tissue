@@ -1,0 +1,303 @@
+#!/bin/env julia
+
+using Helpers, CLI, Printf, DelimitedFiles, Serialization, Variant, Distributions, HypothesisTests, Glob, TSV
+
+function somatic(;bl_path = "/home/annalam/datasets/ar_focus/mutations/somatic.blacklist", alignment_path = "ar_focus/merged_alignments", protein_altering=true, require_germline=false, ox_filter=true, min_germline_reads=50)
+	println("Sample\tChrom\tPosition\tRef allele\tMut allele\tGene\tEffect\tMutant allele%\tWBC allele%\tBG allele%\tGNOMAD\tCOSMIC\tClinVar\tStrand bias")
+
+	# Read mutation blacklist into memory
+	blacklisted = Set(strip(line) for line in eachline(bl_path))
+
+	# Generate a protein effect prediction for all somatic mutations
+	variants = String[]
+	mut_files = glob("*.mut")
+	for line in eachline(pipeline(`cat $mut_files`, `grep Somatic`))
+		cols = split(line, '\t')
+		push!(variants, join(cols[1:4], '\t'))
+	end
+	unique!(variants)
+
+	println(stderr, "Predicting effect for $(length(variants)) mutations...")
+	effects = predict_effect(variants)
+	effects = Dict(variants[k] => effects[k] for k in 1:length(variants))
+	variants = []    # Release memory
+
+	for file in glob("*.mut")
+		patient = replace(file, ".mut", "")
+		println(stderr, patient)
+		d = read_tsv(file)
+		notes_col = findone(d.headers, "NOTES")
+		samples = d.headers[notes_col+1:end-1]
+		V = size(d, 1); S = length(samples)
+
+		germline = [r"WBC|gDNA" in s for s in samples]
+		without_germline = !any(germline)
+		if without_germline
+			println(stderr, "Patient $patient has no matched germline samples.")
+			if require_germline; continue; end
+		end
+		for v in 1:V
+			if !("Somatic" in d[v, "NOTES"]); continue; end
+
+			alt_reads = zeros(Int, S); total_reads = zeros(Int, S)
+			starred = falses(S)
+			for s in 1:S
+				cols = split(d[v, notes_col + s], ':')
+				alt_reads[s] = parse(Int, cols[1])
+				total_reads[s] = parse(Int, cols[2])
+				starred[s] = endswith(d[v, notes_col + s], '*')
+			end
+
+			germline_alt = sum(alt_reads[germline])
+			germline_total = sum(total_reads[germline])
+			if germline_total < min_germline_reads && without_germline == false; continue; end
+
+			mut_signature = join(d[v, 1:4], '\t')
+			if mut_signature in blacklisted; continue; end
+			gene, effect = effects[mut_signature]
+			if protein_altering && !is_protein_altering(effect); continue; end
+			m = match(r"GNOMAD:(0\.\d+)", d[v, notes_col])
+			gnomad = (m == nothing) ? NaN : parse(Float64, m.captures[1])
+			if gnomad >= 0.005; continue; end
+			
+			m = match(r"ClinVar:.+?\.", d[v, notes_col])
+			clinvar = (m == nothing) ? "" : m.match
+			
+			m = match(r"COSMIC:.+?\.", d[v, notes_col])
+			cosmic = (m == nothing) ? "" : m.match
+
+			for s in findall(starred)
+				# Filter based on strand bias
+				cols = split(d[v, notes_col + s], ':')
+				mut_plus, ref_plus = parse.(Int, split(cols[4], ','))
+				if (mut_plus == 0 || mut_plus == 100) && abs(mut_plus - ref_plus) >= 20; continue; end
+				if abs(mut_plus - ref_plus) >= 40; continue; end
+
+				@printf("%s\t", samples[s])
+				@printf("%s\t%d\t%s\t%s", d[v, 1], d[v, 2], d[v, 3], d[v, 4])
+				@printf("\t%s\t%s", gene, effect)
+				@printf("\t%.1f%% (%d / %d)", alt_reads[s] / total_reads[s] * 100, alt_reads[s], total_reads[s])
+				if without_germline == false
+					@printf("\t%.1f%% (%d / %d)", germline_alt / germline_total * 100, germline_alt, germline_total)
+				else
+					@printf("\t")
+				end
+				@printf("\t%.3f%%", d[v, "BACKGROUND%"])
+				@printf("\t%s", isfinite(gnomad) ? gnomad * 100 : "")
+				@printf("\t%s", cosmic)
+				@printf("\t%s", clinvar)
+
+				# Show strand bias as well
+				cols = split(d[v, notes_col + s], ':')
+				@printf("\t%s%% vs %s%%", mut_plus, ref_plus)
+
+			end
+		end
+	end
+end
+
+
+function predict_effect(variants::Vector{String}; genome="~/tools/annovar-2019-10-24/humandb/hg38")
+	genome_version = basename(genome)
+	humandb_dir = expanduser(dirname(genome))
+	tmp_prefix = @sprintf("annovar-%04X", rand(0:2^16-1))
+	reformatted_path = "$tmp_prefix.avinput"
+
+	# Create an input file in ANNOVAR-compatible format. Indels must be changed
+	# so they use '-' as the ref or alt allele.
+	reformatted_file = open(reformatted_path, "w")	
+	for variant in variants
+		chr, pos, ref, alt = split(variant, '\t')
+		start = parse(Int, pos)
+		if length(ref) == 1 && length(alt) > 1
+			@assert ref[1] == alt[1]
+			ref = "-"; alt = alt[2:end];              # Simple insertion
+		elseif length(ref) > 1 && length(alt) == 1
+			@assert ref[1] == alt[1]
+			ref = ref[2:end]; alt = "-"; start += 1;  # Simple deletion
+		elseif length(ref) > 1 && length(alt) > 1
+			error("Effect predictions for block substitutions unimplemented!")
+		end
+		stop = start + length(ref) - 1
+		write(reformatted_file, "$chr\t$start\t$stop\t$ref\t$alt\n")
+	end
+	close(reformatted_file)
+
+	run(pipeline(`table_annovar.pl $reformatted_path $humandb_dir --buildver $genome_version --remove --outfile $tmp_prefix --operation g --protocol refGene`, stderr=devnull))
+
+	anno_path = "$tmp_prefix.$(genome_version)_multianno.txt"
+	anno_file = open(anno_path); readline(anno_file)
+	effects = map(eachline(anno_file)) do line
+		c = split(line, '\t')
+		@assert length(c) >= 7
+		gene, effect = translate_annovar_effect(c[7], c[6],
+			length(c) >= 9 ? c[9] : "", length(c) >= 10 ? c[10] : "")
+		if effect == "Unknown" && !("unknown\tUNKNOWN" in line)
+			warn("Cannot parse protein change:\n$line")
+		end
+
+		# Special case for TERT promoter mutations
+		position = parse(Int, c[2])
+		if c[1] == "chr5" && 1_295_069 <= position <= 1_295_568
+			gene = "TERT"
+			effect = "Promoter mutation"
+		end
+		return (gene, effect)
+	end
+	rm(reformatted_path); rm(anno_path)
+	return effects
+end
+
+mutable struct ChromAnnotations
+	position::Vector{Int32}
+	change::Vector{Int16}
+	#annotation::Vector{Float32}
+	annotation::Vector
+end
+
+mutable struct Annotations
+	prefix::String
+	chromosomes::Dict{String, ChromAnnotations}
+end
+
+base_num = Dict{String, Int16}("A" => 1, "C" => 2, "G" => 3, "T" => 4)
+function encode_ref_alt(ref, alt)
+	if length(ref) == 1 && length(alt) == 1
+		ref_num = get(base_num, ref, 0)
+		alt_num = get(base_num, alt, 0)
+		if ref_num == 0 || alt_num == 0; return 0; end
+		return ref_num * 16 + alt_num   # Base substitution
+	elseif abs(length(ref) - length(alt)) % 3 == 0
+		return 1     # Non-frameshift indel
+	else
+		return 2     # Frameshift indel
+	end
+end
+
+drop_chr_prefix(chr) = startswith(chr, "chr") ? chr[4:end] : chr
+
+function annotate(db_path::String)
+	db = open(deserialize, db_path)
+	prefix = db.prefix
+	for mut_file in filter(f -> endswith(f, ".mut"), readdir())
+		println(mut_file)
+		d = readtsv(mut_file, text=true)
+		headers = d[1, :]
+		notes_col = findone(headers, "NOTES")
+		chr = ""; anno = nothing
+		for r in 2:size(d, 1)
+			if prefix in d[r, notes_col]; continue; end
+			if d[r, 1] != chr
+				chr = d[r, 1]
+				anno = get(db.chromosomes, drop_chr_prefix(chr), nothing)
+			end
+			if anno == nothing; continue; end
+
+			matches = searchsorted(anno.position, parse(Int32, d[r, 2]))
+			if isempty(matches); continue; end
+
+			change = encode_ref_alt(d[r, 3], d[r, 4])
+			for m in matches
+				if anno.change[m] != change; continue; end
+				if anno.annotation[m] isa Float32
+					d[r, notes_col] *= @sprintf(" %s:%g.", prefix,
+						anno.annotation[m])
+				elseif anno.annotation[m] isa String
+					d[r, notes_col] *= " $prefix:$(anno.annotation[m])."
+				end
+			end
+		end
+		writedlm(mut_file, d)
+	end
+end
+
+# A mapping from gene names to canonical transcript variant
+canonical_transcripts = Set{String}();
+genes_with_canonical = Set{String}();
+
+function translate_annovar_effect(gene, func, exonic_func, aa_change)
+	if !(r"^((exonic|splicing|intergenic|intronic|upstream|downstream|UTR5|UTR3|ncRNA_exonic|ncRNA_intronic|ncRNA_splicing|ncRNA_UTR5);?)*$" in func)
+		error("Unrecognized variant effect '$func'.")
+	end
+
+	# Build database of canonical transcripts if not already built
+	if isempty(canonical_transcripts)
+		canonical = String[]
+		genes = String[]
+		for r in eachrow(readtsv("/home/annalam/homo_sapiens/uniprot_canonical_isoforms.tsv")[2:end, :])
+			if r[3] == ""; continue; end
+			append!(canonical, split(r[3], ','))
+			push!(genes, r[1])
+		end
+		global canonical_transcripts = Set(canonical)
+		global genes_with_canonical = Set(genes)
+	end
+
+	effects = String[]
+	if "ncRNA_exonic" in func
+		push!(effects, "ncRNA exon")  # Check this before "exonic" below
+	elseif "exonic" in func
+		canonical = falses(0)
+		for effect in split(aa_change, r"[;,] ?")
+			m = match(r"^.+:([NX]M_\d+):.*:p.(.+)", effect)
+			if m == nothing; return (gene, "Unknown"); end
+			transcript = m.captures[1]
+			change = m.captures[2]
+
+			m = match(r"^([A-Z*])\d+(.+)|(\d+_\d+)(del)", change)
+			if m == nothing; return (gene, "Unknown"); end
+			
+			if m.captures[1] == m.captures[2]
+				push!(effects, "Synonymous p.$(change)")
+			elseif "fs" in m.captures[2]
+				push!(effects, "Frameshift p.$(change)")
+			elseif "del" in m.captures[2]
+				push!(effects, "Non-frameshift deletion p.$(change)")
+			elseif "ins" in m.captures[2]
+				push!(effects, "Non-frameshift insertion p.$(change)")
+			elseif m.captures[2] == "*"
+				push!(effects, "Stopgain p.$(change[1:end-1])X")
+			elseif m.captures[2] == "X"
+				push!(effects, "Stopgain p.$(change)")
+			elseif m.captures[2] == "?"
+				push!(effects, "Startloss p.$(change)")
+			elseif m.captures[1] == "X" || m.captures[1] == "*"
+				push!(effects, "Stoploss p.$(change)")
+			elseif length(m.captures[1]) == length(m.captures[2]) == 1
+				push!(effects, "Missense p.$(change)")
+			else
+				return (gene, "Unknown")
+			end
+
+			push!(canonical, transcript in canonical_transcripts)
+		end
+
+		# Only keep canonical isoform effects, if there are any
+		if any(canonical)
+			effects = effects[canonical]
+		elseif gene in genes_with_canonical
+			push!(effects, "Only affects a non-canonical isoform")
+		end
+		effects = unique(effects)
+
+	elseif "UTR3" in func; push!(effects, "3'-UTR");
+	elseif "UTR5" in func; push!(effects, "5'-UTR");
+	elseif "upstream" in func; push!(effects, "Upstream");
+	elseif "downstream" in func; push!(effects, "Downstream");
+	elseif "intronic" in func; push!(effects, "Intronic");
+	elseif "intergenic" in func || func == ""
+		push!(effects, "Intergenic")
+		gene = ""    # TODO: This line needed?
+	end
+
+	if "splicing" in func; 
+		pushfirst!(effects, "Splice site");
+	end
+
+	if isempty(effects); return (gene, "Unknown"); end
+
+
+	return (gene, join(effects, ". "))
+end
+
+subcommands(somatic, predict_effect, annotate, infer_cancer_fraction, germline)
